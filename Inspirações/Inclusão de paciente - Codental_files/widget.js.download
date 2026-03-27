@@ -1,0 +1,1552 @@
+(function () {
+  "use strict";
+
+  if (window.Signal) {
+    console.warn("Signal widget already initialized");
+    return;
+  }
+
+  // Cookie helpers
+  function getCookie(name) {
+    const value = `; ${document.cookie}`;
+    const parts = value.split(`; ${name}=`);
+    if (parts.length === 2) return parts.pop().split(";").shift();
+    return null;
+  }
+
+  // Two-level TLDs where the second-to-last segment is part of the TLD
+  const TWO_LEVEL_TLDS = ["com", "co", "org", "net", "gov", "edu", "mil"];
+
+  function setCookie(name, value, days = 365) {
+    const expires = new Date(Date.now() + days * 864e5).toUTCString();
+    const hostParts = window.location.hostname.split(".");
+    // For two-level TLDs like .com.br, .co.uk, take last 3 parts; otherwise last 2
+    const isTwoLevelTLD =
+      hostParts.length > 2 &&
+      TWO_LEVEL_TLDS.includes(hostParts[hostParts.length - 2]);
+    const domainSegments = isTwoLevelTLD ? 3 : 2;
+    const baseDomain =
+      hostParts.length > domainSegments
+        ? "." + hostParts.slice(-domainSegments).join(".")
+        : "." + window.location.hostname;
+    document.cookie = `${name}=${value}; expires=${expires}; path=/; domain=${baseDomain}; SameSite=Lax`;
+  }
+
+  function debounce(fn, delay) {
+    let timer = null;
+    return function (...args) {
+      if (timer) clearTimeout(timer);
+      timer = setTimeout(() => {
+        timer = null;
+        fn.apply(this, args);
+      }, delay);
+    };
+  }
+
+  class SignalWidget {
+    constructor(config) {
+      this.config = {
+        appId: config.appId,
+        apiUrl: config.apiUrl || window.location.origin,
+        brandColor: config.brandColor || "#0066FF",
+        welcomeText: config.welcomeText || "Olá! Como podemos te ajudar hoje?",
+        embedded: config.embedded === true,
+        userData: {
+          userId: config.userId || null,
+          email: config.email || null,
+          name: config.name || null,
+          company: config.company || null,
+          phone: config.phone || null,
+          signed_up_at: config.signed_up_at || null,
+          custom_data: config.custom_data || null,
+          userHash: config.userHash || null,
+        },
+      };
+
+      this.sessionToken = this.getOrCreateSessionToken();
+      this.isOpen =
+        this.config.embedded ||
+        localStorage.getItem("signal_widget_open") === "true";
+      this.unreadCount = parseInt(
+        localStorage.getItem("signal_unread_count") || "0",
+        10,
+      );
+      this.launcherIframe = null;
+      this.messengerIframe = null;
+      this.lightbox = null;
+      this.videoLightbox = null;
+      this.outboundContainer = null;
+      this.currentOutboundMessage = null;
+      this.outboundExpanded = false;
+      this.dismissedOutboundIds = JSON.parse(
+        localStorage.getItem("signal_dismissed_outbound") || "[]",
+      );
+      this.messagePreviewContainer = null;
+      this.currentMessagePreview = null;
+      this.messengerReady = false;
+      this.pendingMessengerMessages = [];
+      this.audioContext = null;
+      this.audioUnlocked = false;
+      this.originalTitle = null;
+      this.titleFlashInterval = null;
+      this.titleFlashState = false;
+      this.init();
+    }
+
+    getOrCreateSessionToken() {
+      let token = getCookie("signal_session_token");
+      if (!token) {
+        token = localStorage.getItem("signal_session_token");
+        if (token) {
+          setCookie("signal_session_token", token);
+          localStorage.removeItem("signal_session_token");
+        } else {
+          token =
+            "session_" +
+            Math.random().toString(36).substr(2, 9) +
+            Date.now().toString(36);
+          setCookie("signal_session_token", token);
+        }
+      }
+      return token;
+    }
+
+    async init() {
+      this.createLauncherIframe();
+      this.createMessengerIframe();
+      this.createLightbox();
+      this.createVideoLightbox();
+      this.createOutboundContainer();
+      this.createMessagePreviewContainer();
+      this.setupMessageListener();
+      // Identify must complete before any API calls that require a valid session token
+      await this.identify();
+
+      this.setupPageViewTracking();
+
+      // Unified Escape key handler for all overlays
+      this._escapeHandler = (e) => {
+        if (e.key !== "Escape") return;
+        if (this.largePostOverlay?.style.display === "flex") {
+          this.dismissLargePost();
+        } else if (this.videoLightbox?.style.display === "flex") {
+          this.closeVideoLightbox();
+        } else if (this.lightbox?.style.display === "flex") {
+          this.closeLightbox();
+        }
+      };
+      document.addEventListener("keydown", this._escapeHandler);
+
+      if (this.isOpen) {
+        this.open();
+      } else {
+        // Restore message preview if exists and widget is closed
+        this.restoreMessagePreview();
+      }
+
+      // Unlock audio on first user interaction (required by browsers)
+      this.setupAudioUnlock();
+    }
+
+    restoreMessagePreview() {
+      const savedPreview = localStorage.getItem("signal_message_preview");
+      if (savedPreview && this.unreadCount > 0) {
+        try {
+          const message = JSON.parse(savedPreview);
+          this.showMessagePreview(message);
+        } catch (e) {
+          localStorage.removeItem("signal_message_preview");
+        }
+      }
+    }
+
+    setupAudioUnlock() {
+      const unlockAudio = () => {
+        if (this.audioUnlocked) return;
+
+        try {
+          this.audioContext = new (
+            window.AudioContext || window.webkitAudioContext
+          )();
+          // Create and play a silent buffer to unlock
+          const buffer = this.audioContext.createBuffer(1, 1, 22050);
+          const source = this.audioContext.createBufferSource();
+          source.buffer = buffer;
+          source.connect(this.audioContext.destination);
+          source.start(0);
+          this.audioUnlocked = true;
+        } catch (e) {
+          // Silent fail
+        }
+
+        // Remove listeners after unlocking
+        document.removeEventListener("click", unlockAudio);
+        document.removeEventListener("touchstart", unlockAudio);
+        document.removeEventListener("keydown", unlockAudio);
+      };
+
+      document.addEventListener("click", unlockAudio);
+      document.addEventListener("touchstart", unlockAudio);
+      document.addEventListener("keydown", unlockAudio);
+    }
+
+    createLauncherIframe() {
+      if (this.config.embedded) return;
+
+      const iframe = document.createElement("iframe");
+      const launcherParams = new URLSearchParams({
+        brandColor: this.config.brandColor,
+      });
+      iframe.src = `${this.config.apiUrl}/widget/launcher?${launcherParams}`;
+      iframe.style.cssText = `
+        position: fixed;
+        bottom: 20px;
+        right: 20px;
+        width: 56px;
+        height: 56px;
+        border: none;
+        background: transparent;
+        z-index: 2147483644;
+      `;
+      iframe.id = "signal-launcher";
+      iframe.setAttribute("allowtransparency", "true");
+      iframe.setAttribute("title", "Chat launcher");
+      // Append to <html> instead of <body> so Turbo/Turbolinks body swaps don't remove widget elements
+      document.documentElement.appendChild(iframe);
+      this.launcherIframe = iframe;
+    }
+
+    createMessengerIframe() {
+      if (this.messengerIframe) return;
+
+      const iframe = document.createElement("iframe");
+      iframe.src = `${this.config.apiUrl}/widget/messenger`;
+      iframe.style.cssText = this.config.embedded
+        ? `
+          position: fixed;
+          inset: 0;
+          width: 100vw;
+          height: 100vh;
+          max-height: none;
+          border: none;
+          border-radius: 0;
+          box-shadow: none;
+          z-index: 2147483645;
+          display: none;
+          background: white;
+        `
+        : `
+          position: fixed;
+          bottom: 100px;
+          right: 20px;
+          width: 380px;
+          height: 600px;
+          max-height: calc(100vh - 120px);
+          border: none;
+          border-radius: 16px;
+          box-shadow: 0 5px 40px rgba(0,0,0,0.16);
+          z-index: 2147483645;
+          display: none;
+          background: white;
+        `;
+      iframe.setAttribute("title", "Chat messenger");
+      iframe.setAttribute("allow", "display-capture");
+      document.documentElement.appendChild(iframe);
+      this.messengerIframe = iframe;
+    }
+
+    createLightbox() {
+      const overlay = document.createElement("div");
+      overlay.id = "signal-lightbox";
+      overlay.style.cssText = `
+        position: fixed;
+        inset: 0;
+        background: rgba(0,0,0,0.9);
+        z-index: 2147483647;
+        display: none;
+        align-items: center;
+        justify-content: center;
+        cursor: zoom-out;
+      `;
+      overlay.innerHTML = `
+        <img style="max-width: 90%; max-height: 90%; object-fit: contain;" />
+        <button style="position: absolute; top: 20px; right: 20px; background: none; border: none; color: white; font-size: 32px; cursor: pointer;">&times;</button>
+      `;
+      overlay.addEventListener("click", () => this.closeLightbox());
+      document.documentElement.appendChild(overlay);
+      this.lightbox = overlay;
+    }
+
+    openLightbox(url) {
+      const img = this.lightbox.querySelector("img");
+      img.src = url;
+      this.lightbox.style.display = "flex";
+    }
+
+    closeLightbox() {
+      this.lightbox.style.display = "none";
+      this.lightbox.querySelector("img").src = "";
+    }
+
+    createVideoLightbox() {
+      const overlay = document.createElement("div");
+      overlay.id = "signal-video-lightbox";
+      overlay.style.cssText = `
+        position: fixed;
+        inset: 0;
+        background: rgba(0,0,0,0.9);
+        z-index: 2147483647;
+        display: none;
+        align-items: center;
+        justify-content: center;
+      `;
+      overlay.innerHTML = `
+        <video controls style="max-width: 90%; max-height: 90%; outline: none;"></video>
+        <button style="position: absolute; top: 20px; right: 20px; background: none; border: none; color: white; font-size: 32px; cursor: pointer;">&times;</button>
+      `;
+      overlay
+        .querySelector("button")
+        .addEventListener("click", () => this.closeVideoLightbox());
+      // Close on overlay click (but not on video click)
+      overlay.addEventListener("click", (e) => {
+        if (e.target === overlay) {
+          this.closeVideoLightbox();
+        }
+      });
+      document.documentElement.appendChild(overlay);
+      this.videoLightbox = overlay;
+    }
+
+    openVideoLightbox(url) {
+      const video = this.videoLightbox.querySelector("video");
+      video.src = url;
+      this.videoLightbox.style.display = "flex";
+      video.play().catch(() => {
+        // Autoplay may be blocked
+      });
+    }
+
+    closeVideoLightbox() {
+      const video = this.videoLightbox.querySelector("video");
+      video.pause();
+      video.src = "";
+      this.videoLightbox.style.display = "none";
+    }
+
+    createOutboundContainer() {
+      // Add animation styles
+      if (!document.getElementById("signal-outbound-styles")) {
+        const style = document.createElement("style");
+        style.id = "signal-outbound-styles";
+        style.textContent = `
+          @keyframes signal-slide-up {
+            from { opacity: 0; transform: translateY(20px); }
+            to { opacity: 1; transform: translateY(0); }
+          }
+          @keyframes signal-fade-in {
+            from { opacity: 0; }
+            to { opacity: 1; }
+          }
+          @keyframes signal-modal-up {
+            from { opacity: 0; transform: translateY(40px) scale(0.97); }
+            to { opacity: 1; transform: translateY(0) scale(1); }
+          }
+          .signal-outbound-card .signal-dismiss-btn {
+            opacity: 0;
+            transition: opacity 0.2s ease;
+          }
+          .signal-outbound-card:hover .signal-dismiss-btn {
+            opacity: 1;
+          }
+          .signal-reaction-btn {
+            width: 40px;
+            height: 40px;
+            border: 2px solid #e5e7eb;
+            background: white;
+            border-radius: 50%;
+            cursor: pointer;
+            font-size: 18px;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            transition: all 0.15s ease;
+          }
+          .signal-reaction-btn:hover {
+            transform: scale(1.15);
+            border-color: #d1d5db;
+          }
+          .signal-reaction-btn.selected {
+            border-color: var(--signal-brand-color, #0066FF);
+            background: color-mix(in srgb, var(--signal-brand-color, #0066FF) 10%, white);
+          }
+          .signal-large-post-body img {
+            width: 100%;
+            display: block;
+            margin: 0;
+            border-radius: 4px;
+          }
+          .signal-large-post-body p {
+            margin: 0 0 12px 0;
+            line-height: 1.6;
+          }
+          .signal-large-post-body ul, .signal-large-post-body ol {
+            margin: 0 0 12px 0;
+            padding-left: 24px;
+          }
+          .signal-large-post-body li {
+            margin-bottom: 4px;
+            line-height: 1.6;
+          }
+          .signal-large-post-body h1, .signal-large-post-body h2, .signal-large-post-body h3 {
+            font-weight: 600;
+            text-align: center;
+            margin: 16px 0 8px 0;
+          }
+          .signal-large-post-body a {
+            color: #2563eb;
+            text-decoration: underline;
+          }
+          .signal-close-btn:hover {
+            background: #f3f4f6 !important;
+          }
+        `;
+        document.head.appendChild(style);
+      }
+
+      const container = document.createElement("div");
+      container.id = "signal-outbound";
+      container.style.cssText = `
+        position: fixed;
+        bottom: 100px;
+        right: 20px;
+        z-index: 2147483643;
+        font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+      `;
+      document.documentElement.appendChild(container);
+      this.outboundContainer = container;
+
+      // Create large post overlay
+      const overlay = document.createElement("div");
+      overlay.id = "signal-large-post";
+      overlay.style.cssText = `
+        position: fixed;
+        inset: 0;
+        background: rgba(0,0,0,0.5);
+        z-index: 2147483646;
+        display: none;
+        align-items: center;
+        justify-content: center;
+        font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+        animation: signal-fade-in 0.2s ease-out;
+      `;
+      overlay.addEventListener("click", (e) => {
+        if (e.target === overlay) this.dismissLargePost();
+      });
+      document.documentElement.appendChild(overlay);
+      this.largePostOverlay = overlay;
+    }
+
+    createMessagePreviewContainer() {
+      // Add hover styles for close button
+      if (!document.getElementById("signal-message-preview-styles")) {
+        const style = document.createElement("style");
+        style.id = "signal-message-preview-styles";
+        style.textContent = `
+          @keyframes signal-preview-slide-up {
+            from { opacity: 0; transform: translateY(20px); }
+            to { opacity: 1; transform: translateY(0); }
+          }
+          .signal-preview-close {
+            opacity: 0;
+            transition: opacity 0.2s ease;
+          }
+          .signal-preview-card:hover .signal-preview-close {
+            opacity: 1;
+          }
+        `;
+        document.head.appendChild(style);
+      }
+
+      const container = document.createElement("div");
+      container.id = "signal-message-preview";
+      container.style.cssText = `
+        position: fixed;
+        bottom: 100px;
+        right: 20px;
+        z-index: 2147483643;
+        font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+        display: none;
+      `;
+      document.documentElement.appendChild(container);
+      this.messagePreviewContainer = container;
+    }
+
+    showMessagePreview(message) {
+      if (this.isOpen || !message) return;
+
+      this.currentMessagePreview = message;
+      localStorage.setItem("signal_message_preview", JSON.stringify(message));
+
+      const plainBody = this.stripHtml(message.body);
+      const maxLength = 60;
+      const truncatedBody =
+        plainBody.length > maxLength
+          ? plainBody.substring(0, maxLength) + "..."
+          : plainBody;
+
+      const authorName = message.author_name || 'Suporte';
+      const resolvedAvatar = this.resolveUrl(message.author_avatar);
+      const avatarHtml = resolvedAvatar
+        ? `<img src="${this.escapeHtml(resolvedAvatar)}" style="width: 100%; height: 100%; object-fit: cover; border-radius: 50%;" />`
+        : this.buildAvatarHtml(authorName, null, 40, false);
+
+      this.messagePreviewContainer.innerHTML = `
+        <div class="signal-preview-card" style="
+          position: relative;
+          width: 340px;
+          height: 66px;
+          background: white;
+          border-radius: 12px;
+          border: 1px solid #E5E7EB;
+          box-shadow: 0 5px 40px rgba(0,0,0,0.16);
+          overflow: hidden;
+          cursor: pointer;
+          animation: signal-preview-slide-up 0.3s ease-out;
+          display: flex;
+          align-items: center;
+          padding: 0 16px;
+          padding-right: 40px;
+          box-sizing: border-box;
+        " onclick="window.Signal.instance.openFromPreview()">
+          <div style="display: flex; align-items: center; gap: 12px; min-width: 0; overflow: hidden;">
+            <div style="
+              width: 40px;
+              height: 40px;
+              border-radius: 50%;
+              background: #F3F4F6;
+              flex-shrink: 0;
+              display: flex;
+              align-items: center;
+              justify-content: center;
+              overflow: hidden;
+            ">
+              ${avatarHtml}
+            </div>
+            <div style="flex: 1; min-width: 0;">
+              <p style="margin: 0; font-size: 14px; color: #111; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;">${this.escapeHtml(truncatedBody)}</p>
+              <p style="margin: 4px 0 0 0; font-size: 13px; color: #6B7280;">${this.escapeHtml(authorName)} · Agora</p>
+            </div>
+          </div>
+          <button class="signal-preview-close" onclick="event.stopPropagation(); window.Signal.instance.dismissMessagePreview()" style="
+            position: absolute;
+            top: -8px;
+            right: -8px;
+            width: 24px;
+            height: 24px;
+            border: 1px solid #E5E7EB;
+            background: white;
+            border-radius: 50%;
+            cursor: pointer;
+            color: #6B7280;
+            font-size: 16px;
+            line-height: 1;
+            padding: 0;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            box-shadow: 0 2px 4px rgba(0,0,0,0.1);
+          ">&times;</button>
+        </div>
+      `;
+      this.messagePreviewContainer.style.display = "block";
+      this.startTitleFlash(authorName);
+    }
+
+    dismissMessagePreview() {
+      this.messagePreviewContainer.innerHTML = "";
+      this.messagePreviewContainer.style.display = "none";
+      this.currentMessagePreview = null;
+      localStorage.removeItem("signal_message_preview");
+      this.stopTitleFlash();
+    }
+
+    startTitleFlash(agentName) {
+      if (this.isOpen) return;
+
+      if (!this.originalTitle) {
+        this.originalTitle = document.title;
+      }
+
+      if (this.titleFlashInterval) {
+        clearInterval(this.titleFlashInterval);
+      }
+
+      this.titleFlashState = true;
+      document.title = `${agentName} diz...`;
+
+      this.titleFlashInterval = setInterval(() => {
+        this.titleFlashState = !this.titleFlashState;
+        document.title = this.titleFlashState
+          ? `${agentName} diz...`
+          : this.originalTitle;
+      }, 3000);
+    }
+
+    stopTitleFlash() {
+      if (this.titleFlashInterval) {
+        clearInterval(this.titleFlashInterval);
+        this.titleFlashInterval = null;
+      }
+
+      if (this.originalTitle) {
+        document.title = this.originalTitle;
+        this.originalTitle = null;
+      }
+
+      this.titleFlashState = false;
+    }
+
+    // Sends a postMessage to the messenger iframe after a delay to ensure it's ready
+    postToMessengerDelayed(message, delay = 500) {
+      setTimeout(() => {
+        this.messengerIframe?.contentWindow?.postMessage(message, "*");
+      }, delay);
+    }
+
+    // Sends a postMessage to the messenger, queuing it if the messenger isn't ready yet
+    postToMessengerWhenReady(message) {
+      if (this.messengerReady) {
+        this.messengerIframe?.contentWindow?.postMessage(message, "*");
+      } else {
+        this.pendingMessengerMessages.push(message);
+      }
+    }
+
+    flushPendingMessengerMessages() {
+      const messages = this.pendingMessengerMessages.splice(0);
+      for (const message of messages) {
+        this.messengerIframe?.contentWindow?.postMessage(message, "*");
+      }
+    }
+
+    openConversationInMessenger(conversationId) {
+      if (!conversationId) return;
+      this.postToMessengerWhenReady({
+        type: "signal:messenger:openConversation",
+        conversationId,
+      });
+    }
+
+    openFromPreview() {
+      const conversationId = this.currentMessagePreview?.conversation_id;
+      this.dismissMessagePreview();
+      this.open();
+      this.openConversationInMessenger(conversationId);
+    }
+
+    async fetchOutboundMessages() {
+      try {
+        const response = await fetch(
+          `${this.config.apiUrl}/api/v1/widget/outbound_messages`,
+          { headers: this.widgetHeaders() },
+        );
+        if (response.ok) {
+          const data = await response.json();
+          const messages = data.messages || [];
+          // Filter out dismissed messages
+          const pendingMessages = messages.filter(
+            (m) => !this.dismissedOutboundIds.includes(m.id),
+          );
+          if (pendingMessages.length > 0 && !this.currentOutboundMessage) {
+            this.showOutboundMessage(pendingMessages[0]);
+          }
+        }
+      } catch (error) {
+        console.error("Signal: Failed to fetch outbound messages", error);
+      }
+    }
+
+    showOutboundMessage(message) {
+      if (this.isOpen || !message) return;
+
+      this.currentOutboundMessage = message;
+      this.markOutboundSeen(message.id);
+
+      if (message.message_type === "chat") {
+        this.showChatOutbound(message);
+      } else if (message.message_type === "post" && message.post_format === "large") {
+        this.showLargePostOutbound(message);
+      } else {
+        // Small post or any other type
+        this.showSmallPostOutbound(message);
+      }
+    }
+
+    showChatOutbound(message) {
+      if (message.delivery_style === "badge") {
+        this.incrementUnread();
+      } else if (message.delivery_style === "full") {
+        this.dismissOutbound();
+        this.open();
+        this.openConversationInMessenger(message.conversation_id);
+      } else {
+        this.outboundExpanded = false;
+        this.renderSnippetOutbound(message);
+      }
+    }
+
+    showSmallPostOutbound(message) {
+      if (message.delivery_style === "badge") {
+        this.incrementUnread();
+      } else if (message.delivery_style === "full") {
+        this.outboundExpanded = true;
+        this.renderFullOutbound(message);
+      } else {
+        this.outboundExpanded = false;
+        this.renderSnippetOutbound(message);
+      }
+    }
+
+    showLargePostOutbound(message) {
+      if (message.delivery_style === "badge") {
+        this.incrementUnread();
+      } else if (message.delivery_style === "full") {
+        this.renderLargePostModal(message);
+      } else {
+        this.outboundExpanded = false;
+        this.renderSnippetOutbound(message);
+      }
+    }
+
+    incrementUnread() {
+      this.setUnreadCount(this.unreadCount + 1);
+    }
+
+    renderSnippetOutbound(message) {
+      const authorName = message.author_name || "Team";
+      const avatarHtml = this.buildAvatarHtml(authorName, message.author_avatar_url);
+
+      this.outboundContainer.innerHTML = `
+        <div class="signal-outbound-card" style="
+          position: relative;
+          width: 320px;
+          background: white;
+          border-radius: 16px;
+          box-shadow: 0 4px 24px rgba(0,0,0,0.12);
+          cursor: pointer;
+          animation: signal-slide-up 0.3s ease-out;
+          padding: 16px;
+        " onclick="window.Signal.instance.expandOutbound()">
+          ${this.buildOutboundDismissButton("event.stopPropagation(); window.Signal.instance.dismissOutbound()")}
+          <div style="display: flex; align-items: center; gap: 12px; margin-bottom: 12px;">
+            ${avatarHtml}
+            <span style="font-size: 14px; color: #6b7280; font-weight: 500;">${this.escapeHtml(authorName)}</span>
+          </div>
+          <p style="margin: 0; font-size: 15px; color: #111; line-height: 1.5;">${this.stripHtml(message.body)}</p>
+        </div>
+      `;
+      this.outboundContainer.style.display = "block";
+    }
+
+    buildReplySection(message) {
+      const replyType = message.reply_type || (message.message_type === "chat" ? "text" : "none");
+
+      if (replyType === "text") {
+        return `
+          <div style="margin-top: 16px; display: flex; gap: 8px;">
+            <textarea id="signal-outbound-reply" placeholder="Digite uma mensagem..." style="
+              flex: 1;
+              padding: 10px 12px;
+              border: 1px solid #E5E7EB;
+              border-radius: 12px;
+              font-size: 14px;
+              resize: none;
+              font-family: inherit;
+              outline: none;
+            " rows="2"></textarea>
+            <button onclick="window.Signal.instance.replyToOutbound()" style="
+              align-self: flex-end;
+              padding: 10px;
+              background: ${this.config.brandColor};
+              color: white;
+              border: none;
+              border-radius: 12px;
+              cursor: pointer;
+            ">
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="22" y1="2" x2="11" y2="13"></line><polygon points="22 2 15 22 11 13 2 9 22 2"></polygon></svg>
+            </button>
+          </div>
+        `;
+      }
+
+      if (replyType === "reactions") {
+        return this.buildReactionBar(message);
+      }
+
+      return "";
+    }
+
+    buildReactionBar(message) {
+      const emojis = [
+        { key: "thumbs_up", emoji: "\uD83D\uDC4D" },
+        { key: "thumbs_down", emoji: "\uD83D\uDC4E" },
+        { key: "heart", emoji: "\u2764\uFE0F" },
+        { key: "tada", emoji: "\uD83C\uDF89" },
+        { key: "sad", emoji: "\uD83D\uDE22" },
+      ];
+      const currentReaction = message.reaction;
+      const buttons = emojis
+        .map(
+          (e) =>
+            `<button class="signal-reaction-btn ${currentReaction === e.key ? "selected" : ""}"
+              style="${currentReaction === e.key ? `--signal-brand-color: ${this.config.brandColor}; border-color: ${this.config.brandColor}; background: color-mix(in srgb, ${this.config.brandColor} 10%, white);` : ""}"
+              onclick="window.Signal.instance.reactToOutbound('${e.key}')">${e.emoji}</button>`,
+        )
+        .join("");
+
+      return `<div style="margin-top: 16px; display: flex; justify-content: center; gap: 8px;">${buttons}</div>`;
+    }
+
+    async reactToOutbound(emojiKey) {
+      if (!this.currentOutboundMessage) return;
+
+      try {
+        await fetch(
+          `${this.config.apiUrl}/api/v1/widget/outbound_messages/${this.currentOutboundMessage.id}/react`,
+          {
+            method: "POST",
+            headers: this.widgetHeaders(true),
+            body: JSON.stringify({ reaction: emojiKey }),
+          },
+        );
+        // Update local state and re-render
+        this.currentOutboundMessage.reaction = emojiKey;
+        if (this.outboundExpanded) {
+          this.renderFullOutbound(this.currentOutboundMessage);
+        }
+        // Also update large post modal if visible
+        if (this.largePostOverlay?.style.display === "flex") {
+          this.renderLargePostModal(this.currentOutboundMessage);
+        }
+      } catch (error) {
+        // Silent fail
+      }
+    }
+
+    renderFullOutbound(message) {
+      const authorName = message.author_name || "Team";
+      const avatarHtml = this.buildAvatarHtml(authorName, message.author_avatar_url);
+
+      const titleHtml = message.title
+        ? `<h3 style="margin: 0 0 8px 0; font-size: 18px; font-weight: 700; color: #111;">${this.escapeHtml(message.title)}</h3>`
+        : "";
+
+      const ctaHtml = this.buildCtaButton(message);
+
+      const replyHtml = this.buildReplySection(message);
+
+      this.outboundContainer.innerHTML = `
+        <div class="signal-outbound-card" style="
+          width: 320px;
+          background: white;
+          border-radius: 16px;
+          box-shadow: 0 4px 24px rgba(0,0,0,0.12);
+          animation: signal-slide-up 0.3s ease-out;
+          position: relative;
+          padding: 16px;
+        ">
+          ${this.buildOutboundDismissButton("window.Signal.instance.dismissOutbound()")}
+          <div style="display: flex; align-items: center; gap: 12px; margin-bottom: 12px;">
+            ${avatarHtml}
+            <span style="font-size: 14px; color: #6b7280; font-weight: 500;">${this.escapeHtml(authorName)}</span>
+          </div>
+          ${titleHtml}
+          <div style="margin: 0; font-size: 15px; color: #111; line-height: 1.5;">${this.resolveBodyUrls(message.body)}</div>
+          ${ctaHtml}
+          ${replyHtml}
+        </div>
+      `;
+      this.outboundContainer.style.display = "block";
+    }
+
+    renderLargePostModal(message) {
+      const authorName = message.author_name || "Team";
+      const avatarHtml = this.buildAvatarHtml(authorName, message.author_avatar_url, 32);
+
+      const ctaHtml = this.buildCtaButton(message, true);
+
+      const replyHtml = this.buildReplySection(message);
+
+      this.largePostOverlay.innerHTML = `
+        <div style="
+          width: 90%;
+          max-width: 600px;
+          max-height: 85vh;
+          background: white;
+          border-radius: 12px;
+          box-shadow: 0 25px 50px -12px rgba(0,0,0,0.25);
+          overflow: hidden;
+          display: flex;
+          flex-direction: column;
+          animation: signal-modal-up 0.3s ease-out;
+        ">
+          <!-- Header -->
+          <div style="
+            display: flex;
+            align-items: center;
+            padding: 16px 20px;
+            border-bottom: 1px solid #e5e7eb;
+            flex-shrink: 0;
+          ">
+            <div style="display: flex; align-items: center; gap: 10px; flex: 1;">
+              ${avatarHtml}
+              <span style="font-size: 14px; color: #6b7280;">${this.escapeHtml(authorName)}</span>
+            </div>
+            <button class="signal-close-btn" onclick="window.Signal.instance.dismissLargePost()" style="
+              width: 32px;
+              height: 32px;
+              border: none;
+              background: none;
+              border-radius: 8px;
+              cursor: pointer;
+              color: #6b7280;
+              font-size: 20px;
+              display: flex;
+              align-items: center;
+              justify-content: center;
+              transition: background 0.15s;
+            ">&times;</button>
+          </div>
+
+          <!-- Body (scrollable) -->
+          <div style="
+            flex: 1;
+            overflow-y: auto;
+            padding: 24px 28px;
+          ">
+            ${message.title ? `<h2 style="margin: 0 0 16px 0; font-size: 24px; font-weight: 700; color: #111; text-align: center;">${this.escapeHtml(message.title)}</h2>` : ""}
+
+            <div class="signal-large-post-body" style="font-size: 15px; color: #374151; line-height: 1.6;">
+              ${this.resolveBodyUrls(message.body)}
+            </div>
+
+            ${ctaHtml}
+            ${replyHtml}
+          </div>
+        </div>
+      `;
+      this.largePostOverlay.style.display = "flex";
+    }
+
+    dismissLargePost() {
+      if (this.largePostOverlay) {
+        this.largePostOverlay.innerHTML = "";
+        this.largePostOverlay.style.display = "none";
+      }
+      this.dismissOutbound();
+    }
+
+
+    expandOutbound() {
+      if (!this.currentOutboundMessage) return;
+
+      const message = this.currentOutboundMessage;
+      this.markOutboundSeen(message.id);
+
+      if (message.message_type === "chat") {
+        this.dismissOutbound();
+        this.open();
+        this.openConversationInMessenger(message.conversation_id);
+      } else if (message.message_type === "post" && message.post_format === "large") {
+        // Large post: open fullscreen modal
+        this.outboundContainer.innerHTML = "";
+        this.outboundContainer.style.display = "none";
+        this.renderLargePostModal(message);
+      } else {
+        // Small post or fallback: expand to full card
+        this.outboundExpanded = true;
+        this.renderFullOutbound(message);
+      }
+    }
+
+    dismissOutbound() {
+      if (this.currentOutboundMessage) {
+        this.dismissedOutboundIds.push(this.currentOutboundMessage.id);
+        localStorage.setItem(
+          "signal_dismissed_outbound",
+          JSON.stringify(this.dismissedOutboundIds),
+        );
+        this.markOutboundDismissed(this.currentOutboundMessage.id);
+      }
+      this.outboundContainer.innerHTML = "";
+      this.outboundContainer.style.display = "none";
+      this.currentOutboundMessage = null;
+      this.outboundExpanded = false;
+    }
+
+    async postOutboundAction(id, action) {
+      try {
+        await fetch(
+          `${this.config.apiUrl}/api/v1/widget/outbound_messages/${id}/${action}`,
+          { method: "POST", headers: this.widgetHeaders() },
+        );
+      } catch (error) {
+        // Silent fail
+      }
+    }
+
+    markOutboundSeen(id) {
+      this.postOutboundAction(id, "seen");
+    }
+
+    markOutboundDismissed(id) {
+      this.postOutboundAction(id, "dismiss");
+    }
+
+    clickOutboundButton() {
+      if (this.currentOutboundMessage) {
+        this.postOutboundAction(this.currentOutboundMessage.id, "clicked");
+      }
+    }
+
+    async replyToOutbound() {
+      const textarea = document.getElementById("signal-outbound-reply");
+      if (!textarea || !textarea.value.trim() || !this.currentOutboundMessage)
+        return;
+
+      try {
+        await fetch(
+          `${this.config.apiUrl}/api/v1/widget/outbound_messages/${this.currentOutboundMessage.id}/reply`,
+          {
+            method: "POST",
+            headers: this.widgetHeaders(true),
+            body: JSON.stringify({ body: textarea.value.trim() }),
+          },
+        );
+        this.dismissOutbound();
+        this.open(); // Open the messenger to show the conversation
+      } catch (error) {
+        console.error("Signal: Failed to reply to outbound message", error);
+      }
+    }
+
+    buildCtaButton(message, large = false) {
+      if (!message.button_text || !message.button_url) return "";
+      const padding = large ? "12px 24px" : "10px 20px";
+      const fontSize = large ? "15px" : "14px";
+      const margin = large ? "24px 0" : "16px 0 0 0";
+      const textAlign = large ? "text-align: center;" : "";
+      return `<div style="${textAlign} margin: ${margin};">
+        <a href="${this.escapeHtml(message.button_url)}" target="_blank" rel="noopener noreferrer"
+          onclick="window.Signal.instance.clickOutboundButton()"
+          style="display: inline-block; padding: ${padding}; background: #111827; color: white; border-radius: 8px; text-decoration: none; font-size: ${fontSize}; font-weight: 600;">
+          ${this.escapeHtml(message.button_text)}
+        </a>
+      </div>`;
+    }
+
+    buildOutboundDismissButton(onclickExpr) {
+      return `<button class="signal-dismiss-btn" onclick="${onclickExpr}" style="
+        position: absolute;
+        top: 12px;
+        right: 12px;
+        width: 24px;
+        height: 24px;
+        border: none;
+        background: #f3f4f6;
+        border-radius: 50%;
+        cursor: pointer;
+        color: #6b7280;
+        font-size: 16px;
+        line-height: 1;
+        padding: 0;
+      ">&times;</button>`;
+    }
+
+    buildAvatarHtml(name, avatarUrl, size = 40, useBrandColor = true) {
+      const initial = (name || "S").charAt(0).toUpperCase();
+      if (avatarUrl) {
+        return `<img src="${this.escapeHtml(this.resolveUrl(avatarUrl))}" alt="${this.escapeHtml(name)}" style="width: ${size}px; height: ${size}px; border-radius: 50%; object-fit: cover;">`;
+      }
+      if (useBrandColor) {
+        return `<div style="width: ${size}px; height: ${size}px; border-radius: 50%; background: ${this.config.brandColor}; display: flex; align-items: center; justify-content: center; color: white; font-weight: 600; font-size: ${Math.round(size * 0.4)}px;">${initial}</div>`;
+      }
+      return `<span style="font-size: ${Math.round(size * 0.4)}px; font-weight: 600; color: #6B7280;">${initial}</span>`;
+    }
+
+    widgetHeaders(withJson = false) {
+      const headers = {
+        "X-Widget-App-Id": this.config.appId,
+        "X-Widget-Session-Token": this.sessionToken,
+      };
+      if (withJson) headers["Content-Type"] = "application/json";
+      return headers;
+    }
+
+    escapeHtml(text) {
+      if (typeof text !== "string") return "";
+      return text
+        .replace(/&/g, "&amp;")
+        .replace(/</g, "&lt;")
+        .replace(/>/g, "&gt;")
+        .replace(/"/g, "&quot;")
+        .replace(/'/g, "&#039;");
+    }
+
+    stripHtml(html) {
+      const div = document.createElement("div");
+      div.innerHTML = html;
+      return div.textContent || div.innerText || "";
+    }
+
+    // Resolve a single relative path to an absolute URL using the configured API origin
+    resolveUrl(url) {
+      if (typeof url !== "string" || !url) return url;
+      return url.startsWith("/") ? this.config.apiUrl + url : url;
+    }
+
+    // Convert relative src attributes (e.g. /rails/active_storage/...) to absolute URLs
+    resolveBodyUrls(html) {
+      if (typeof html !== "string") return "";
+      return html.replace(/(src=["'])\/(?!\/)/g, `$1${this.config.apiUrl}/`);
+    }
+
+    setupMessageListener() {
+      window.addEventListener("message", (event) => {
+        const { type } = event.data;
+
+        switch (type) {
+          // Launcher messages
+          case "signal:launcher:requestInit":
+            this.launcherIframe?.contentWindow?.postMessage(
+              {
+                type: "signal:launcher:init",
+                config: {
+                  brandColor: this.config.brandColor,
+                  unreadCount: this.unreadCount,
+                },
+              },
+              "*",
+            );
+            break;
+
+          case "signal:launcher:ready":
+            this.updateLauncherState();
+            break;
+
+          case "signal:launcher:click":
+            this.isOpen ? this.close() : this.open();
+            break;
+
+          // Messenger messages
+          case "signal:messenger:requestInit":
+            this.messengerIframe?.contentWindow?.postMessage(
+              {
+                type: "signal:messenger:init",
+                config: {
+                  appId: this.config.appId,
+                  sessionToken: this.sessionToken,
+                  apiUrl: this.config.apiUrl,
+                  brandColor: this.config.brandColor,
+                  welcomeText: this.config.welcomeText,
+                  embedded: this.config.embedded,
+                  userData: this.config.userData,
+                  currentPageUrl: window.location.href,
+                },
+              },
+              "*",
+            );
+            break;
+
+          case "signal:messenger:ready":
+            this.messengerReady = true;
+            this.flushPendingMessengerMessages();
+            // Messenger is ready with content loaded - now show it
+            if (this.messengerIframe && this.isOpen) {
+              this.messengerIframe.style.display = "block";
+            }
+            break;
+
+          case "signal:messenger:close":
+            if (!this.config.embedded) this.close();
+            break;
+
+          case "signal:messenger:openImage":
+            this.openLightbox(event.data.url);
+            break;
+
+          case "signal:messenger:openVideo":
+            this.openVideoLightbox(event.data.url);
+            break;
+
+          case "signal:messenger:unreadCountChanged":
+            this.setUnreadCount(event.data.count);
+            break;
+
+          case "signal:messenger:notificationSound":
+            this.playNotificationSound();
+            break;
+
+          case "signal:messenger:newAgentMessage":
+            if (!this.isOpen) {
+              this.showMessagePreview(event.data.message);
+              this.incrementUnread();
+            }
+            // Notify external listeners (e.g., React Native app)
+            window.Signal._newMessageListeners.forEach(function(cb) {
+              try { cb(); } catch(e) {}
+            });
+            break;
+
+          case "signal:widget:showLargePost":
+            if (event.data.postData) {
+              this.renderLargePostModal(event.data.postData);
+            }
+            break;
+        }
+      });
+    }
+
+    updateLauncherState() {
+      this.launcherIframe?.contentWindow?.postMessage(
+        {
+          type: "signal:launcher:setOpen",
+          isOpen: this.isOpen,
+        },
+        "*",
+      );
+      this.launcherIframe?.contentWindow?.postMessage(
+        {
+          type: "signal:launcher:updateBadge",
+          count: this.unreadCount,
+        },
+        "*",
+      );
+    }
+
+    setUnreadCount(count) {
+      this.unreadCount = count;
+      localStorage.setItem("signal_unread_count", count.toString());
+      this.launcherIframe?.contentWindow?.postMessage(
+        {
+          type: "signal:launcher:updateBadge",
+          count,
+        },
+        "*",
+      );
+    }
+
+    open(options) {
+      const text = typeof options === 'string' ? options : options?.text || null;
+
+      this.createMessengerIframe();
+      this.messengerIframe.style.display = "block";
+
+      this.isOpen = true;
+      if (!this.config.embedded) {
+        localStorage.setItem("signal_widget_open", "true");
+      }
+      this.setUnreadCount(0);
+      this.updateLauncherState();
+      this.trackEvent("widget_opened");
+
+      // Hide outbound message and large post when messenger is open
+      if (this.outboundContainer) {
+        this.outboundContainer.style.display = "none";
+      }
+      if (this.largePostOverlay) {
+        this.largePostOverlay.innerHTML = "";
+        this.largePostOverlay.style.display = "none";
+      }
+
+      this.dismissMessagePreview();
+
+      if (text) {
+        this.postToMessengerWhenReady({
+          type: "signal:messenger:startNewChat",
+          text,
+        });
+      }
+    }
+
+    close() {
+      if (this.config.embedded) return;
+
+      if (this.messengerIframe) {
+        this.messengerIframe.contentWindow?.postMessage(
+          { type: "signal:messenger:widgetClosed" },
+          "*",
+        );
+        this.messengerIframe.style.display = "none";
+      }
+      this.isOpen = false;
+      localStorage.setItem("signal_widget_open", "false");
+      this.updateLauncherState();
+      this.trackEvent("widget_closed");
+    }
+
+    async identify(userData = null) {
+      if (userData) {
+        Object.assign(this.config.userData, userData);
+      }
+
+      try {
+        const response = await fetch(
+          `${this.config.apiUrl}/api/v1/widget/identify`,
+          {
+            method: "POST",
+            headers: this.widgetHeaders(true),
+            body: JSON.stringify({
+              user_id: this.config.userData.userId,
+              user_hash: this.config.userData.userHash,
+              email: this.config.userData.email,
+              name: this.config.userData.name,
+              phone: this.config.userData.phone,
+              signed_up_at: this.config.userData.signed_up_at,
+              company: this.config.userData.company,
+              custom_data: this.config.userData.custom_data,
+            }),
+          },
+        );
+
+        if (response.ok) {
+          const result = await response.json();
+          if (result.session_token) {
+            this.sessionToken = result.session_token;
+            setCookie("signal_session_token", this.sessionToken);
+          }
+
+          // Notify messenger of identity change with updated session token
+          this.messengerIframe?.contentWindow?.postMessage(
+            {
+              type: "signal:messenger:identify",
+              sessionToken: this.sessionToken,
+              userData: this.config.userData,
+            },
+            "*",
+          );
+        }
+      } catch (error) {
+        console.error("Signal: Failed to identify user", error);
+      }
+    }
+
+    async trackEvent(eventType) {
+      try {
+        await fetch(`${this.config.apiUrl}/api/v1/widget/events`, {
+          method: "POST",
+          headers: this.widgetHeaders(true),
+          body: JSON.stringify({ event_type: eventType }),
+        });
+      } catch (error) {
+        // Silent fail
+      }
+    }
+
+    async sendEvent(eventName, data = {}) {
+      if (!eventName) {
+        console.warn("[Signal] sendEvent requires an event name");
+        return;
+      }
+
+      try {
+        await fetch(`${this.config.apiUrl}/api/v1/widget/events`, {
+          method: "POST",
+          headers: this.widgetHeaders(true),
+          body: JSON.stringify({ event_type: eventName, data }),
+        });
+      } catch (error) {
+        console.error("[Signal] Failed to send event", error);
+      }
+    }
+
+    async trackPageView() {
+      const currentUrl = window.location.href;
+
+      // Skip if URL hasn't changed to avoid duplicate polling cycles
+      if (this.lastTrackedUrl === currentUrl) return;
+      this.lastTrackedUrl = currentUrl;
+
+      try {
+        await fetch(`${this.config.apiUrl}/api/v1/widget/page_view`, {
+          method: "POST",
+          headers: this.widgetHeaders(true),
+          body: JSON.stringify({
+            url: currentUrl,
+            title: document.title,
+            referrer: document.referrer,
+          }),
+        });
+        // Fetch outbound messages after page view
+        this.fetchOutboundMessages();
+      } catch (error) {
+        // Silent fail
+      }
+    }
+
+    setupPageViewTracking() {
+      this.lastTrackedUrl = null;
+      this.trackPageView();
+
+      const debouncedNavigationHandler = debounce(() => {
+        this.trackPageView();
+        this.updateMessengerPageUrl();
+      }, 300);
+
+      const debouncedUrlUpdate = debounce(() => {
+        this.updateMessengerPageUrl();
+      }, 300);
+
+      const originalPushState = history.pushState;
+      const originalReplaceState = history.replaceState;
+
+      history.pushState = (...args) => {
+        originalPushState.apply(history, args);
+        debouncedNavigationHandler();
+      };
+
+      history.replaceState = (...args) => {
+        originalReplaceState.apply(history, args);
+        debouncedUrlUpdate();
+      };
+
+      window.addEventListener("popstate", debouncedNavigationHandler);
+    }
+
+    updateMessengerPageUrl() {
+      this.messengerIframe?.contentWindow?.postMessage(
+        {
+          type: "signal:messenger:updatePageUrl",
+          pageUrl: window.location.href,
+        },
+        "*",
+      );
+    }
+
+    playNotificationSound() {
+      try {
+        // Use shared AudioContext if available, otherwise create new one
+        const ctx =
+          this.audioContext ||
+          new (window.AudioContext || window.webkitAudioContext)();
+
+        // Resume if suspended (browser autoplay policy)
+        if (ctx.state === "suspended") {
+          ctx.resume();
+        }
+
+        const osc1 = ctx.createOscillator();
+        const osc2 = ctx.createOscillator();
+        const gain = ctx.createGain();
+
+        osc1.frequency.value = 800;
+        osc2.frequency.value = 600;
+        osc1.type = "sine";
+        osc2.type = "sine";
+
+        gain.gain.setValueAtTime(0.3, ctx.currentTime);
+        gain.gain.exponentialRampToValueAtTime(0.01, ctx.currentTime + 0.3);
+
+        osc1.connect(gain);
+        osc2.connect(gain);
+        gain.connect(ctx.destination);
+
+        osc1.start(ctx.currentTime);
+        osc2.start(ctx.currentTime);
+        osc1.stop(ctx.currentTime + 0.3);
+        osc2.stop(ctx.currentTime + 0.3);
+
+        // Store context for reuse if we created a new one
+        if (!this.audioContext) {
+          this.audioContext = ctx;
+        }
+      } catch (error) {
+        // Silent fail
+      }
+    }
+  }
+
+  // Public API
+  window.Signal = {
+    _newMessageListeners: [],
+    onNewMessage: function(cb) {
+      window.Signal._newMessageListeners.push(cb);
+    },
+    init: (config) => {
+      window.Signal.instance = new SignalWidget(config);
+    },
+    // Intercom-style API
+    boot: (config) => {
+      if (!window.Signal.instance) {
+        window.Signal.instance = new SignalWidget(config);
+      }
+    },
+    update: (userData) => window.Signal.instance?.identify(userData),
+    shutdown: () => {
+      const inst = window.Signal.instance;
+      if (!inst) return;
+
+      inst.close();
+
+      // Clear session data
+      document.cookie =
+        "signal_session_token=; expires=Thu, 01 Jan 1970 00:00:00 UTC; path=/;";
+      const storageKeys = [
+        "signal_session_token",
+        "signal_widget_open",
+        "signal_unread_count",
+        "signal_message_preview",
+        "signal_dismissed_outbound",
+      ];
+      storageKeys.forEach((key) => localStorage.removeItem(key));
+
+      if (inst._escapeHandler) {
+        document.removeEventListener("keydown", inst._escapeHandler);
+      }
+
+      // Remove widget elements from DOM
+      const elements = [
+        inst.launcherIframe,
+        inst.messengerIframe,
+        inst.lightbox,
+        inst.videoLightbox,
+        inst.outboundContainer,
+        inst.largePostOverlay,
+        inst.messagePreviewContainer,
+      ];
+      elements.forEach((el) => el?.remove());
+
+      window.Signal.instance = null;
+    },
+    // Original API
+    identify: (userData) => window.Signal.instance?.identify(userData),
+    open: (options) => window.Signal.instance?.open(options),
+    close: () => window.Signal.instance?.close(),
+    sendEvent: (eventName, data) => window.Signal.instance?.sendEvent(eventName, data),
+    available: async () => {
+      const instance = window.Signal.instance;
+      if (!instance || !instance.config.appId) {
+        console.warn('[Signal] Widget not initialized. Call Signal.init() first.');
+        return null;
+      }
+      try {
+        const response = await fetch(`${instance.config.apiUrl}/api/v1/widget/availability`, {
+          headers: {
+            'Content-Type': 'application/json',
+            'X-Widget-App-Id': instance.config.appId,
+          },
+        });
+        if (!response.ok) return null;
+        return await response.json();
+      } catch (error) {
+        console.error('[Signal] Failed to check availability', error);
+        return null;
+      }
+    },
+  };
+
+  // Auto-init if config is present
+  if (window.SignalConfig) {
+    window.Signal.init(window.SignalConfig);
+  }
+})();

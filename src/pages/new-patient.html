@@ -1,0 +1,247 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>SmileFlow - Novo Paciente</title>
+  <link rel="stylesheet" href="../css/global.css">
+  <link rel="stylesheet" href="../css/patients.css">
+  <link rel="stylesheet" href="../css/new-patient.css">
+  <!-- Feather icons -->
+  <script src="https://unpkg.com/feather-icons"></script>
+</head>
+<body>
+
+  <!-- Sidebar -->
+  <nav class="sidebar glass-panel">
+    <div class="sidebar-logo">
+      <i data-feather="smile"></i>
+      <span>SmileFlow</span>
+    </div>
+    
+    <a href="#" class="nav-item">
+      <i data-feather="calendar"></i>
+      Agenda
+    </a>
+    <a href="./patients.html" class="nav-item active">
+      <i data-feather="users"></i>
+      Pacientes
+    </a>
+    <a href="#" class="nav-item">
+      <i data-feather="dollar-sign"></i>
+      Financeiro
+    </a>
+    <a href="#" class="nav-item">
+      <i data-feather="activity"></i>
+      CRC
+    </a>
+    
+    <div style="flex-grow: 1;"></div>
+    
+    <a href="#" class="nav-item">
+      <i data-feather="settings"></i>
+      Configurações
+    </a>
+  </nav>
+
+  <!-- Main Content -->
+  <main class="main-content">
+    
+    <a href="./patients.html" class="back-link">
+      <i data-feather="arrow-left" style="width: 16px; height: 16px;"></i>
+      Voltar para pacientes
+    </a>
+
+    <div class="topbar">
+      <h1 class="page-title">Inclusão de paciente</h1>
+    </div>
+
+    <form id="newPatientForm">
+      
+      <!-- DADOS BÁSICOS -->
+      <div class="card glass-panel form-card">
+        <h2 class="card-title">
+          <i data-feather="user"></i> Dados Pessoais
+        </h2>
+        
+        <div class="form-grid">
+          <div class="form-group form-group-full">
+            <label for="name">Nome completo *</label>
+            <input type="text" id="name" name="name" class="input-field" required placeholder="Digite o nome do paciente">
+          </div>
+
+          <div class="form-group">
+            <label for="phone">Celular (WhatsApp) *</label>
+            <input type="text" id="phone" name="phone" class="input-field" required placeholder="(00) 00000-0000">
+          </div>
+          
+          <div class="form-group">
+            <label for="phone_landline">Telefone fixo</label>
+            <input type="text" id="phone_landline" name="phone_landline" class="input-field" placeholder="(00) 0000-0000">
+          </div>
+
+          <div class="form-group">
+            <label for="email">E-mail</label>
+            <input type="email" id="email" name="email" class="input-field" placeholder="email@exemplo.com.br">
+          </div>
+          
+          <div class="form-group">
+            <label for="reminder_preference">Lembretes por</label>
+            <select id="reminder_preference" name="reminder_preference" class="input-field">
+              <option value="whatsapp" selected>WhatsApp</option>
+              <option value="sms">SMS</option>
+              <option value="email">E-mail</option>
+            </select>
+          </div>
+
+          <div class="form-group">
+            <label for="cpf">CPF</label>
+            <input type="text" id="cpf" name="cpf" class="input-field" placeholder="000.000.000-00">
+          </div>
+
+          <div class="form-group">
+            <label for="rg">RG</label>
+            <input type="text" id="rg" name="rg" class="input-field" placeholder="00.000.000-0">
+          </div>
+
+          <div class="form-group">
+            <label for="birth_date">Data de nascimento</label>
+            <input type="date" id="birth_date" name="birth_date" class="input-field">
+          </div>
+
+          <div class="form-group">
+            <label for="gender">Sexo</label>
+            <select id="gender" name="gender" class="input-field">
+              <option value="" disabled selected>Selecione...</option>
+              <option value="male">Masculino</option>
+              <option value="female">Feminino</option>
+              <option value="other">Outro</option>
+            </select>
+          </div>
+
+          <div class="form-group">
+            <label for="profession">Profissão</label>
+            <input type="text" id="profession" name="profession" class="input-field" placeholder="Ex: Engenheiro(a)">
+          </div>
+
+          <div class="form-group">
+            <label for="how_found">Como nos conheceu?</label>
+            <select id="how_found" name="how_found" class="input-field">
+              <option value="" disabled selected>Selecione...</option>
+              <option value="Indicacao">Indicação</option>
+              <option value="Instagram">Instagram</option>
+              <option value="Facebook">Facebook</option>
+              <option value="Google">Google / Pesquisa</option>
+              <option value="Fachada">Passou na frente (Fachada)</option>
+              <option value="Outros">Outros</option>
+            </select>
+          </div>
+
+          <div class="form-group form-group-full" style="display: flex; align-items: center; gap: 0.5rem; margin-top: 0.5rem;">
+            <input type="checkbox" id="is_foreign" name="is_foreign" style="accent-color: var(--primary-color); width: 1.2rem; height: 1.2rem;">
+            <label for="is_foreign" style="margin-bottom: 0;">Paciente é estrangeiro</label>
+          </div>
+        </div>
+      </div>
+
+      <!-- ENDEREÇO -->
+      <div class="card glass-panel form-card">
+        <h2 class="card-title">
+          <i data-feather="map-pin"></i> Endereço
+        </h2>
+        
+        <div class="form-grid">
+          <div class="form-group">
+            <label for="address_zip">CEP</label>
+            <input type="text" id="address_zip" name="address_zip" class="input-field" placeholder="00000-000">
+          </div>
+
+          <div class="form-group" style="grid-column: 1 / -2;">
+            <label for="address_street">Endereço (Rua, Av.)</label>
+            <input type="text" id="address_street" name="address_street" class="input-field" placeholder="Ex: Rua das Flores">
+          </div>
+
+          <div class="form-group">
+            <label for="address_number">Número</label>
+            <input type="text" id="address_number" name="address_number" class="input-field" placeholder="Ex: 123">
+          </div>
+
+          <div class="form-group form-group-full">
+            <label for="address_complement">Complemento</label>
+            <input type="text" id="address_complement" name="address_complement" class="input-field" placeholder="Apto 42, Bloco B">
+          </div>
+
+          <div class="form-group">
+            <label for="address_neighborhood">Bairro</label>
+            <input type="text" id="address_neighborhood" name="address_neighborhood" class="input-field" placeholder="Centro">
+          </div>
+
+          <div class="form-group">
+            <label for="address_city">Cidade</label>
+            <input type="text" id="address_city" name="address_city" class="input-field" placeholder="Sua Cidade">
+          </div>
+
+          <div class="form-group">
+            <label for="address_state">UF</label>
+            <select id="address_state" name="address_state" class="input-field">
+              <option value="" disabled selected>Selecione...</option>
+              <option value="AC">AC</option>
+              <option value="AL">AL</option>
+              <option value="AP">AP</option>
+              <option value="AM">AM</option>
+              <option value="BA">BA</option>
+              <option value="CE">CE</option>
+              <option value="DF">DF</option>
+              <option value="ES">ES</option>
+              <option value="GO">GO</option>
+              <option value="MA">MA</option>
+              <option value="MT">MT</option>
+              <option value="MS">MS</option>
+              <option value="MG">MG</option>
+              <option value="PA">PA</option>
+              <option value="PB">PB</option>
+              <option value="PR">PR</option>
+              <option value="PE">PE</option>
+              <option value="PI">PI</option>
+              <option value="RJ">RJ</option>
+              <option value="RN">RN</option>
+              <option value="RS">RS</option>
+              <option value="RO">RO</option>
+              <option value="RR">RR</option>
+              <option value="SC">SC</option>
+              <option value="SP">SP</option>
+              <option value="SE">SE</option>
+              <option value="TO">TO</option>
+            </select>
+          </div>
+        </div>
+      </div>
+
+      <!-- INFORMAÇÕES ADICIONAIS -->
+      <div class="card glass-panel form-card">
+        <h2 class="card-title">
+          <i data-feather="file-text"></i> Informações Adicionais (Responsável ou observações)
+        </h2>
+        
+        <div class="form-group form-group-full">
+          <label for="notes">Anotações Gerais (Nome do titular do convênio, dados do responsável financeiro, etc.)</label>
+          <textarea id="notes" name="notes" class="input-field" rows="4" placeholder="Insira quaisquer anotações adicionais necessárias..."></textarea>
+        </div>
+      </div>
+
+      <div class="form-footer">
+        <button type="button" class="btn btn-outline" onclick="window.location.href='./patients.html'">Cancelar</button>
+        <button type="submit" class="btn btn-primary" id="submitBtn">
+          <i data-feather="save"></i> Salvar Paciente
+        </button>
+      </div>
+      
+    </form>
+  </main>
+
+  <script src="../js/new-patient.js" type="module"></script>
+  <script>
+    feather.replace();
+  </script>
+</body>
+</html>

@@ -1,0 +1,95 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>SmileFlow - Pacientes</title>
+  <link rel="stylesheet" href="../css/global.css">
+  <link rel="stylesheet" href="../css/patients.css">
+  <!-- Feather icons -->
+  <script src="https://unpkg.com/feather-icons"></script>
+</head>
+<body>
+
+  <!-- Sidebar -->
+  <nav class="sidebar glass-panel">
+    <div class="sidebar-logo">
+      <i data-feather="smile"></i>
+      <span>SmileFlow</span>
+    </div>
+    
+    <a href="#" class="nav-item">
+      <i data-feather="calendar"></i>
+      Agenda
+    </a>
+    <a href="./patients.html" class="nav-item active">
+      <i data-feather="users"></i>
+      Pacientes
+    </a>
+    <a href="#" class="nav-item">
+      <i data-feather="dollar-sign"></i>
+      Financeiro
+    </a>
+    <a href="#" class="nav-item">
+      <i data-feather="activity"></i>
+      CRC
+    </a>
+    
+    <div style="flex-grow: 1;"></div>
+    
+    <a href="#" class="nav-item">
+      <i data-feather="settings"></i>
+      Configurações
+    </a>
+  </nav>
+
+  <!-- Main Content -->
+  <main class="main-content">
+    <div class="topbar">
+      <h1 class="page-title">Pacientes</h1>
+      <button class="btn btn-primary" onclick="window.location.href='./new-patient.html'">
+        <i data-feather="plus"></i>
+        Novo Paciente
+      </button>
+    </div>
+
+    <!-- Toolbar -->
+    <div class="toolbar">
+      <div class="search-bar glass-panel">
+        <i data-feather="search"></i>
+        <input type="text" id="searchInput" class="input-field" placeholder="Buscar por nome, telefone ou CPF...">
+      </div>
+    </div>
+
+    <!-- Table -->
+    <div class="patients-table-container">
+      <table class="patients-table">
+        <thead>
+          <tr>
+            <th>Paciente</th>
+            <th>CPF</th>
+            <th>Última Consulta</th>
+            <th>Status (CRC)</th>
+            <th>Ações</th>
+          </tr>
+        </thead>
+        <tbody id="patientsTableBody">
+          <tr>
+            <td colspan="5">
+              <div class="empty-state glass-panel">
+                <i data-feather="loader" class="spin"></i>
+                <h3>Carregando pacientes...</h3>
+              </div>
+            </td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+  </main>
+
+  <script src="../js/patients.js" type="module"></script>
+  <script>
+    feather.replace();
+  </script>
+</body>
+</html>

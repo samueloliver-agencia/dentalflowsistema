@@ -1,0 +1,18 @@
+# Ambiente e dependências
+.env
+node_modules/
+.tmp/
+.vscode/
+
+# Build e relatórios
+dist/
+dist-ssr/
+build/
+coverage/
+
+# Ferramentas IDE e Logs
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+.eslintcache
+*.log

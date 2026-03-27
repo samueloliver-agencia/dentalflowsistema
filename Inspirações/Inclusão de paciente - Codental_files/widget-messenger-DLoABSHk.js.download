@@ -1,0 +1,2 @@
+import{h as t,r}from"./client-DHb_MIWV.js";/* empty css               */import{e as o}from"./Messenger-D3MQ-DBL.js";const e=document.getElementById("widget-root");e&&t.createRoot(e).render(r.createElement(o));
+//# sourceMappingURL=widget-messenger-DLoABSHk.js.map
